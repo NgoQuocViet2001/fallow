@@ -21,8 +21,12 @@ pub mod tokenize;
 pub mod types;
 
 use rustc_hash::FxHashMap;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
@@ -64,6 +68,8 @@ pub const DUPES_DEFAULT_IGNORES: &[&str] = &[
     "**/__mocks__/**",
 ];
 
+static DEFAULT_IGNORE_SET: OnceLock<IgnoreSet> = OnceLock::new();
+
 #[derive(Clone)]
 pub(super) struct TokenizedFile {
     path: PathBuf,
@@ -77,6 +83,22 @@ pub(super) struct TokenizedFile {
 struct IgnoreSet {
     all: GlobSet,
     defaults: Vec<&'static str>,
+}
+
+enum IgnoreSetHandle {
+    Shared(&'static IgnoreSet),
+    Owned(IgnoreSet),
+}
+
+impl Deref for IgnoreSetHandle {
+    type Target = IgnoreSet;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Shared(ignore_set) => ignore_set,
+            Self::Owned(ignore_set) => ignore_set,
+        }
+    }
 }
 
 pub(super) fn refresh_near_group_metrics(group: &mut types::CloneGroup) {
@@ -388,7 +410,7 @@ fn find_duplicates_inner(
 
     let extra_ignores = build_ignore_set(config);
     let default_skip_counts = extra_ignores
-        .as_ref()
+        .as_deref()
         .map(|ignores| {
             std::iter::repeat_with(|| AtomicUsize::new(0))
                 .take(ignores.defaults.len())
@@ -400,7 +422,7 @@ fn find_duplicates_inner(
         root,
         files,
         config,
-        extra_ignores: extra_ignores.as_ref(),
+        extra_ignores: extra_ignores.as_deref(),
         default_skip_counts: &default_skip_counts,
         cache_root,
     });
@@ -408,7 +430,7 @@ fn find_duplicates_inner(
     let report = detect_and_postprocess(root, config, file_data, corpus_totals, focus_files);
 
     let default_ignore_skips =
-        build_default_ignore_skips(extra_ignores.as_ref(), &default_skip_counts);
+        build_default_ignore_skips(extra_ignores.as_deref(), &default_skip_counts);
 
     DuplicationRun {
         report,
@@ -613,15 +635,29 @@ fn apply_line_suppressions(
 }
 
 /// Build a merged ignore set from built-in and user-provided duplicates ignores.
-#[expect(
-    clippy::expect_used,
-    reason = "duplicate ignore globs are validated before clone detection"
-)]
-fn build_ignore_set(config: &DuplicatesConfig) -> Option<IgnoreSet> {
+fn build_ignore_set(config: &DuplicatesConfig) -> Option<IgnoreSetHandle> {
     if !config.ignore_defaults && config.ignore.is_empty() {
         return None;
     }
 
+    if config.ignore_defaults && config.ignore.is_empty() {
+        if let Some(ignore_set) = DEFAULT_IGNORE_SET.get() {
+            return Some(IgnoreSetHandle::Shared(ignore_set));
+        }
+        let compiled = compile_ignore_set(config)?;
+        return Some(IgnoreSetHandle::Shared(
+            DEFAULT_IGNORE_SET.get_or_init(|| compiled),
+        ));
+    }
+
+    compile_ignore_set(config).map(IgnoreSetHandle::Owned)
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "duplicate ignore globs are validated before clone detection"
+)]
+fn compile_ignore_set(config: &DuplicatesConfig) -> Option<IgnoreSet> {
     let mut builder = GlobSetBuilder::new();
     let mut defaults = Vec::new();
 
@@ -735,6 +771,21 @@ mod tests {
             ..DuplicatesConfig::default()
         };
         assert!(build_ignore_set(&config).is_none());
+    }
+
+    #[test]
+    fn build_ignore_set_reuses_default_only_compilation() {
+        let config = DuplicatesConfig::default();
+        let first = build_ignore_set(&config).expect("default ignore set");
+        let second = build_ignore_set(&config).expect("default ignore set");
+
+        let IgnoreSetHandle::Shared(first) = first else {
+            panic!("default ignore set was not cached");
+        };
+        let IgnoreSetHandle::Shared(second) = second else {
+            panic!("default ignore set was not cached");
+        };
+        assert_eq!(std::ptr::from_ref(first), std::ptr::from_ref(second));
     }
 
     #[test]
